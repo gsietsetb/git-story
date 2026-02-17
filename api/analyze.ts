@@ -1,0 +1,234 @@
+import type { VercelRequest, VercelResponse } from '@vercel/node';
+
+const GH = 'https://api.github.com';
+
+async function ghFetch(path: string, token?: string) {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'GitStory/1.0',
+  };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`${GH}${path}`, { headers });
+  if (!res.ok) {
+    const text = await res.text();
+    if (res.status === 403 && text.includes('rate limit')) {
+      throw new Error('GitHub API rate limit exceeded. Try again later or add a GitHub token.');
+    }
+    throw new Error(`GitHub API error ${res.status}: ${text.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+function parseGitHubInput(input: string): { owner: string; repo: string } | null {
+  const clean = input.trim().replace(/\.git$/, '').replace(/\/$/, '');
+  const urlMatch = clean.match(/(?:https?:\/\/)?github\.com\/([^/]+)\/([^/]+)/);
+  if (urlMatch) return { owner: urlMatch[1], repo: urlMatch[2] };
+  const slashMatch = clean.match(/^([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+)$/);
+  if (slashMatch) return { owner: slashMatch[1], repo: slashMatch[2] };
+  return null;
+}
+
+function assignLanes(episodes: any[]) {
+  episodes.sort((a: any, b: any) => a.forkCommitIndex - b.forkCommitIndex);
+  const laneEnds: number[] = [];
+  for (const ep of episodes) {
+    const start = ep.forkCommitIndex;
+    const end = ep.mergeCommitIndex ?? start + 5;
+    let idx = laneEnds.findIndex((e) => e <= start);
+    if (idx === -1) {
+      idx = laneEnds.length;
+      laneEnds.push(end);
+    } else {
+      laneEnds[idx] = end;
+    }
+    ep.lane = Math.floor(idx / 2);
+    ep.side = idx % 2 === 0 ? 'left' : 'right';
+  }
+}
+
+async function analyzeGitHub(owner: string, repo: string, token?: string) {
+  // 1. Repo info
+  const repoInfo = await ghFetch(`/repos/${owner}/${repo}`, token);
+  const defaultBranch: string = repoInfo.default_branch || 'main';
+
+  // 2. Branches
+  const branchesRaw: any[] = await ghFetch(
+    `/repos/${owner}/${repo}/branches?per_page=100`,
+    token,
+  );
+  const branchNames = branchesRaw.map((b: any) => b.name as string);
+
+  // 3. Detect trunks
+  const trunkNames = [defaultBranch];
+  for (const c of ['develop', 'development', 'dev', 'staging', 'stage']) {
+    if (branchNames.includes(c) && c !== defaultBranch) trunkNames.push(c);
+  }
+
+  // 4. Commits per trunk (parallel)
+  const trunks = await Promise.all(
+    trunkNames.map(async (name) => {
+      const raw: any[] = await ghFetch(
+        `/repos/${owner}/${repo}/commits?sha=${name}&per_page=200`,
+        token,
+      );
+      const commits = raw.reverse().map((c: any) => ({
+        hash: c.sha,
+        shortHash: c.sha.slice(0, 7),
+        message: (c.commit?.message || '').split('\n')[0],
+        author: c.author?.login || c.commit?.author?.name || 'Unknown',
+        authorAvatar: c.author?.avatar_url || '',
+        date: c.commit?.author?.date || '',
+        timestamp: new Date(c.commit?.author?.date || 0).getTime(),
+        parents: (c.parents || []).map((p: any) => p.sha),
+        isMerge: (c.parents?.length || 0) > 1,
+      }));
+      return { name, commits };
+    }),
+  );
+
+  // Build index maps
+  const trunkIdxMaps = new Map<string, Map<string, number>>();
+  for (const trunk of trunks) {
+    const m = new Map<string, number>();
+    trunk.commits.forEach((c: any, i: number) => m.set(c.hash, i));
+    trunkIdxMaps.set(trunk.name, m);
+  }
+
+  // 5. PRs = episodes
+  const prsRaw: any[] = await ghFetch(
+    `/repos/${owner}/${repo}/pulls?state=all&per_page=80&sort=updated&direction=desc`,
+    token,
+  );
+
+  const authorsSet = new Set<string>();
+  trunks.forEach((t) => t.commits.forEach((c: any) => authorsSet.add(c.author)));
+
+  const episodes = prsRaw
+    .filter((pr: any) => !trunkNames.includes(pr.head?.ref))
+    .map((pr: any) => {
+      const baseBranch: string = pr.base?.ref || defaultBranch;
+      const parentTrunk = trunkNames.includes(baseBranch) ? baseBranch : defaultBranch;
+      const trunk = trunks.find((t) => t.name === parentTrunk) || trunks[0];
+
+      const isMerged = !!pr.merged_at;
+      const isOpen = pr.state === 'open';
+      const daysSince = Math.floor(
+        (Date.now() - new Date(pr.updated_at).getTime()) / 86400000,
+      );
+      const status: 'merged' | 'unmerged' | 'orphan' = isMerged
+        ? 'merged'
+        : isOpen
+          ? 'unmerged'
+          : daysSince > 30
+            ? 'orphan'
+            : 'unmerged';
+
+      // Find approximate fork position by PR creation date
+      const createdTs = new Date(pr.created_at).getTime();
+      let forkIdx = 0;
+      for (let i = trunk.commits.length - 1; i >= 0; i--) {
+        if (trunk.commits[i].timestamp <= createdTs) {
+          forkIdx = i;
+          break;
+        }
+      }
+
+      // Find merge position
+      let mergeIdx: number | undefined;
+      if (isMerged && pr.merge_commit_sha) {
+        const idxMap = trunkIdxMaps.get(parentTrunk);
+        if (idxMap?.has(pr.merge_commit_sha)) {
+          mergeIdx = idxMap.get(pr.merge_commit_sha);
+        } else if (pr.merged_at) {
+          const mergedTs = new Date(pr.merged_at).getTime();
+          for (let i = trunk.commits.length - 1; i >= 0; i--) {
+            if (trunk.commits[i].timestamp <= mergedTs) {
+              mergeIdx = i;
+              break;
+            }
+          }
+        }
+      }
+
+      const displayName = pr.title
+        .replace(/^feat[:(]?\s*/i, '')
+        .replace(/^fix[:(]?\s*/i, '')
+        .replace(/^chore[:(]?\s*/i, '')
+        .slice(0, 38);
+
+      authorsSet.add(pr.user?.login || 'Unknown');
+
+      return {
+        id: `pr-${pr.number}`,
+        name: pr.head?.ref || `pr-${pr.number}`,
+        displayName,
+        status,
+        parentTrunk,
+        forkPoint: '',
+        forkCommitIndex: forkIdx,
+        mergePoint: pr.merge_commit_sha || undefined,
+        mergeCommitIndex: mergeIdx,
+        commits: [],
+        author: pr.user?.login || 'Unknown',
+        authorAvatar: pr.user?.avatar_url || '',
+        startDate: pr.created_at,
+        endDate: pr.merged_at || pr.updated_at,
+        daysSinceActivity: daysSince,
+        filesChanged: 0,
+        insertions: pr.additions || 0,
+        deletions: pr.deletions || 0,
+        lane: 0,
+        side: 'left' as const,
+        prNumber: pr.number,
+        prUrl: pr.html_url,
+      };
+    });
+
+  assignLanes(episodes);
+  const limited = episodes.slice(0, 40);
+
+  return {
+    repoPath: `https://github.com/${owner}/${repo}`,
+    repoName: repo,
+    mainBranch: defaultBranch,
+    mainCommits: trunks.find((t) => t.name === defaultBranch)?.commits || [],
+    trunks,
+    trunkMerges: [],
+    episodes: limited,
+    stats: {
+      totalCommits: trunks.reduce((s, t) => s + t.commits.length, 0),
+      totalBranches: limited.length,
+      mergedCount: limited.filter((e) => e.status === 'merged').length,
+      unmergedCount: limited.filter((e) => e.status === 'unmerged').length,
+      orphanCount: limited.filter((e) => e.status === 'orphan').length,
+      authors: [...authorsSet],
+    },
+  };
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'POST') return res.status(405).json({ error: 'POST only' });
+
+  const { repoPath, token } = req.body || {};
+  if (!repoPath) return res.status(400).json({ error: 'repoPath required' });
+
+  const parsed = parseGitHubInput(repoPath);
+  if (!parsed) {
+    return res.status(400).json({
+      error: 'Enter a GitHub repo: owner/repo or https://github.com/owner/repo',
+    });
+  }
+
+  try {
+    const data = await analyzeGitHub(parsed.owner, parsed.repo, token);
+    return res.json(data);
+  } catch (e: any) {
+    return res.status(500).json({ error: e.message || String(e) });
+  }
+}
