@@ -13,7 +13,13 @@ async function ghFetch(path: string, token?: string) {
   if (!res.ok) {
     const text = await res.text();
     if (res.status === 403 && text.includes('rate limit')) {
-      throw new Error('GitHub API rate limit exceeded. Try again later or add a GitHub token.');
+      throw new Error('RATE_LIMIT: GitHub API rate limit exceeded. Try again later or sign in with GitHub.');
+    }
+    if (res.status === 404) {
+      throw new Error('NOT_FOUND: Repository not found. If it\'s private, sign in with GitHub first.');
+    }
+    if (res.status === 401) {
+      throw new Error('AUTH_EXPIRED: Your GitHub token is invalid or expired. Please sign in again.');
     }
     throw new Error(`GitHub API error ${res.status}: ${text.slice(0, 200)}`);
   }
