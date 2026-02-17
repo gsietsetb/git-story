@@ -13,6 +13,9 @@ export interface Commit {
 export interface TrunkBranch {
   name: string;
   commits: Commit[];
+  parentTrunk?: string;
+  forkFromRootIndex?: number;
+  level?: number;
 }
 
 export interface Episode {
@@ -51,6 +54,7 @@ export interface GitStoryData {
   repoPath: string;
   repoName: string;
   mainBranch: string;
+  rootTrunkName: string;
   mainCommits: Commit[];
   trunks: TrunkBranch[];
   trunkMerges: TrunkMerge[];

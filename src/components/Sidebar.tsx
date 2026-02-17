@@ -183,8 +183,12 @@ export function Sidebar({
           <div className="space-y-1.5">
             {data.trunks.map((trunk) => {
               const color = TRUNK_COLORS[trunk.name] || '#06b6d4';
+              const isRoot = trunk.name === data.rootTrunkName;
               return (
-                <div key={trunk.name} className="flex items-center gap-2">
+                <div key={trunk.name} className="flex items-center gap-2" style={{ paddingLeft: isRoot ? 0 : 12 }}>
+                  {!isRoot && (
+                    <span className="text-zinc-700 text-[10px]">└</span>
+                  )}
                   <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: color }} />
                   <span className="text-xs font-medium" style={{ color }}>{trunk.name}</span>
                   <span className="text-[10px] text-zinc-600">{trunk.commits.length} commits</span>

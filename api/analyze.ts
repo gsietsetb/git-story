@@ -26,6 +26,14 @@ async function ghFetch(path: string, token?: string) {
   return res.json();
 }
 
+async function ghFetchSafe(path: string, token?: string) {
+  try {
+    return await ghFetch(path, token);
+  } catch {
+    return null;
+  }
+}
+
 function parseGitHubInput(input: string): { owner: string; repo: string } | null {
   const clean = input.trim().replace(/\.git$/, '').replace(/\/$/, '');
   const urlMatch = clean.match(/(?:https?:\/\/)?github\.com\/([^/]+)\/([^/]+)/);
@@ -65,17 +73,28 @@ async function analyzeGitHub(owner: string, repo: string, token?: string) {
   );
   const branchNames = branchesRaw.map((b: any) => b.name as string);
 
-  // 3. Detect trunks
+  // 3. Detect trunks — ALWAYS include main/master + common dev branches
+  const trunkCandidates = ['main', 'master', 'develop', 'development', 'dev', 'staging', 'stage'];
   const trunkNames = [defaultBranch];
-  for (const c of ['develop', 'development', 'dev', 'staging', 'stage']) {
-    if (branchNames.includes(c) && c !== defaultBranch) trunkNames.push(c);
+  for (const c of trunkCandidates) {
+    if (branchNames.includes(c) && !trunkNames.includes(c)) trunkNames.push(c);
   }
+
+  // Root trunk = main/master preferred, else default branch
+  const rootTrunkName =
+    ['main', 'master'].find((n) => trunkNames.includes(n)) || defaultBranch;
+
+  // Ensure root is first
+  const orderedTrunkNames = [
+    rootTrunkName,
+    ...trunkNames.filter((n) => n !== rootTrunkName),
+  ];
 
   // 4. Commits per trunk (parallel)
   const trunks = await Promise.all(
-    trunkNames.map(async (name) => {
+    orderedTrunkNames.map(async (name) => {
       const raw: any[] = await ghFetch(
-        `/repos/${owner}/${repo}/commits?sha=${name}&per_page=200`,
+        `/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(name)}&per_page=200`,
         token,
       );
       const commits = raw.reverse().map((c: any) => ({
@@ -89,7 +108,13 @@ async function analyzeGitHub(owner: string, repo: string, token?: string) {
         parents: (c.parents || []).map((p: any) => p.sha),
         isMerge: (c.parents?.length || 0) > 1,
       }));
-      return { name, commits };
+      return {
+        name,
+        commits,
+        parentTrunk: undefined as string | undefined,
+        forkFromRootIndex: undefined as number | undefined,
+        level: 0,
+      };
     }),
   );
 
@@ -101,7 +126,90 @@ async function analyzeGitHub(owner: string, repo: string, token?: string) {
     trunkIdxMaps.set(trunk.name, m);
   }
 
-  // 5. PRs = episodes
+  // 5. For secondary trunks, find fork point from root via compare API
+  const rootTrunk = trunks.find((t) => t.name === rootTrunkName)!;
+  const rootIdxMap = trunkIdxMaps.get(rootTrunkName)!;
+
+  for (const trunk of trunks) {
+    if (trunk.name === rootTrunkName) {
+      trunk.level = 0;
+      continue;
+    }
+
+    trunk.parentTrunk = rootTrunkName;
+    trunk.level = 1;
+
+    const compare = await ghFetchSafe(
+      `/repos/${owner}/${repo}/compare/${encodeURIComponent(rootTrunkName)}...${encodeURIComponent(trunk.name)}`,
+      token,
+    );
+
+    if (compare?.merge_base_commit?.sha) {
+      const mergeBaseSha = compare.merge_base_commit.sha;
+      if (rootIdxMap.has(mergeBaseSha)) {
+        trunk.forkFromRootIndex = rootIdxMap.get(mergeBaseSha)!;
+      } else {
+        // merge base is not in our 200-commit window; approximate by timestamp
+        const baseTs = new Date(compare.merge_base_commit.commit?.author?.date || 0).getTime();
+        let closest = 0;
+        for (let i = rootTrunk.commits.length - 1; i >= 0; i--) {
+          if (rootTrunk.commits[i].timestamp <= baseTs) {
+            closest = i;
+            break;
+          }
+        }
+        trunk.forkFromRootIndex = closest;
+      }
+    } else {
+      trunk.forkFromRootIndex = 0;
+    }
+  }
+
+  // 6. Detect trunk-to-trunk merges (secondary → root)
+  const trunkMerges: any[] = [];
+  for (let i = 0; i < rootTrunk.commits.length; i++) {
+    const commit = rootTrunk.commits[i];
+    if (!commit.isMerge) continue;
+
+    for (const secondaryTrunk of trunks.filter((t) => t.name !== rootTrunkName)) {
+      const secIdxMap = trunkIdxMaps.get(secondaryTrunk.name);
+      if (!secIdxMap) continue;
+
+      for (const parentSha of commit.parents) {
+        if (secIdxMap.has(parentSha)) {
+          trunkMerges.push({
+            fromTrunk: secondaryTrunk.name,
+            toTrunk: rootTrunkName,
+            fromCommitIndex: secIdxMap.get(parentSha)!,
+            toCommitIndex: i,
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  // Also detect root → secondary merges (less common but possible)
+  for (const secondaryTrunk of trunks.filter((t) => t.name !== rootTrunkName)) {
+    const secIdxMap = trunkIdxMaps.get(secondaryTrunk.name)!;
+    for (let i = 0; i < secondaryTrunk.commits.length; i++) {
+      const commit = secondaryTrunk.commits[i];
+      if (!commit.isMerge) continue;
+      for (const parentSha of commit.parents) {
+        if (rootIdxMap.has(parentSha)) {
+          trunkMerges.push({
+            fromTrunk: rootTrunkName,
+            toTrunk: secondaryTrunk.name,
+            fromCommitIndex: rootIdxMap.get(parentSha)!,
+            toCommitIndex: i,
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  // 7. PRs = episodes
   const prsRaw: any[] = await ghFetch(
     `/repos/${owner}/${repo}/pulls?state=all&per_page=80&sort=updated&direction=desc`,
     token,
@@ -111,10 +219,10 @@ async function analyzeGitHub(owner: string, repo: string, token?: string) {
   trunks.forEach((t) => t.commits.forEach((c: any) => authorsSet.add(c.author)));
 
   const episodes = prsRaw
-    .filter((pr: any) => !trunkNames.includes(pr.head?.ref))
+    .filter((pr: any) => !orderedTrunkNames.includes(pr.head?.ref))
     .map((pr: any) => {
       const baseBranch: string = pr.base?.ref || defaultBranch;
-      const parentTrunk = trunkNames.includes(baseBranch) ? baseBranch : defaultBranch;
+      const parentTrunk = orderedTrunkNames.includes(baseBranch) ? baseBranch : defaultBranch;
       const trunk = trunks.find((t) => t.name === parentTrunk) || trunks[0];
 
       const isMerged = !!pr.merged_at;
@@ -198,9 +306,10 @@ async function analyzeGitHub(owner: string, repo: string, token?: string) {
     repoPath: `https://github.com/${owner}/${repo}`,
     repoName: repo,
     mainBranch: defaultBranch,
-    mainCommits: trunks.find((t) => t.name === defaultBranch)?.commits || [],
+    rootTrunkName,
+    mainCommits: rootTrunk.commits,
     trunks,
-    trunkMerges: [],
+    trunkMerges,
     episodes: limited,
     stats: {
       totalCommits: trunks.reduce((s, t) => s + t.commits.length, 0),
