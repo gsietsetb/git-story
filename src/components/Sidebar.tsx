@@ -20,6 +20,8 @@ interface Props {
   error: string | null;
   focusedEpisode: string | null;
   onFocusEpisode: (id: string) => void;
+  onGoHome?: () => void;
+  user?: { login: string; avatar_url: string; name: string | null } | null;
 }
 
 export function Sidebar({
@@ -31,6 +33,8 @@ export function Sidebar({
   loading,
   focusedEpisode,
   onFocusEpisode,
+  onGoHome,
+  user,
 }: Props) {
   const handleAnalyze = () => {
     if (repoPath.trim() && !loading) onAnalyze();
@@ -48,15 +52,31 @@ export function Sidebar({
   return (
     <aside className="w-72 border-r border-zinc-800 flex flex-col bg-zinc-950/80 shrink-0">
       {/* Header */}
-      <div className="px-4 py-5 border-b border-zinc-800">
-        <h1 className="text-lg font-bold bg-gradient-to-r from-cyan-400 to-blue-500 bg-clip-text text-transparent">
-          Git Story
-        </h1>
-        <p className="text-zinc-600 text-xs mt-0.5">
-          {isGitHubMode
-            ? 'Paste any GitHub repo to visualize'
-            : 'Repos as episodes, not spaghetti'}
-        </p>
+      <div className="px-4 py-4 border-b border-zinc-800 flex items-center justify-between">
+        <div>
+          <h1 className="text-lg font-bold bg-gradient-to-r from-cyan-400 to-blue-500 bg-clip-text text-transparent">
+            Git Story
+          </h1>
+          {data && (
+            <p className="text-zinc-600 text-[10px] mt-0.5 truncate">{data.repoName}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          {user && (
+            <img src={user.avatar_url} alt="" className="w-6 h-6 rounded-full border border-zinc-700" />
+          )}
+          {onGoHome && (
+            <button
+              onClick={onGoHome}
+              className="text-zinc-500 hover:text-cyan-400 transition-colors"
+              title="Back to home"
+            >
+              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="m2.25 12 8.954-8.955c.44-.439 1.152-.439 1.591 0L21.75 12M4.5 9.75v10.125c0 .621.504 1.125 1.125 1.125H9.75v-4.875c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125V21h4.125c.621 0 1.125-.504 1.125-1.125V9.75M8.25 21h8.25" />
+              </svg>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Repo input */}

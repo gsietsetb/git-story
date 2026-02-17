@@ -19,14 +19,14 @@ export function useGitData() {
       .catch(() => {});
   }, []);
 
-  const analyze = useCallback(async (repoPath: string) => {
+  const analyze = useCallback(async (repoPath: string, token?: string | null) => {
     setLoading(true);
     setError(null);
     try {
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repoPath }),
+        body: JSON.stringify({ repoPath, ...(token ? { token } : {}) }),
       });
       if (!res.ok) {
         const err = await res.json();
