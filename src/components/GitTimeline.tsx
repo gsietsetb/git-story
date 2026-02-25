@@ -1,5 +1,5 @@
-import { useRef, useEffect, useMemo, useState } from 'react';
-import type { GitStoryData, Episode, TrunkBranch } from '../types';
+import { useRef, useEffect, useMemo, useState, useCallback } from 'react';
+import type { GitStoryData, Episode } from '../types';
 import { STATUS_COLORS, TRUNK_COLORS } from '../types';
 
 interface Props {
@@ -10,29 +10,41 @@ interface Props {
   onFocusEpisode: (id: string) => void;
 }
 
-const SVG_W = 1200;
 const TOP_PAD = 80;
 const BOT_PAD = 60;
-const TRUNK_GAP = 220;
 const MIN_ARC_OFFSET = 50;
 const ARC_LANE_STEP = 36;
-const MAX_ARC_OFFSET = 240;
+
+function useContainerWidth(ref: React.RefObject<HTMLDivElement | null>) {
+  const [width, setWidth] = useState(800);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(el);
+    setWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, [ref]);
+  return width;
+}
 
 export function GitTimeline({
   data,
-  expandedEpisodes,
   focusedEpisode,
-  onToggleEpisode,
   onFocusEpisode,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [hoveredEp, setHoveredEp] = useState<string | null>(null);
   const [tooltip, setTooltip] = useState<{ x: number; y: number; ep: Episode } | null>(null);
+  const containerWidth = useContainerWidth(scrollRef);
 
   const { trunks } = data;
   const rootTrunkName = data.rootTrunkName || data.mainBranch;
 
-  // ── Root trunk (main/master) ──
   const rootTrunk = useMemo(
     () => trunks.find((t) => t.name === rootTrunkName) || trunks[0],
     [trunks, rootTrunkName],
@@ -42,8 +54,13 @@ export function GitTimeline({
     [trunks, rootTrunkName],
   );
 
+  // Responsive layout constants
+  const svgW = Math.max(600, containerWidth);
+  const trunkGap = Math.min(220, Math.max(120, svgW * 0.2));
+  const maxArcOffset = Math.min(240, Math.max(100, svgW * 0.18));
+
   // ── Unified time axis ──
-  const { minTs, maxTs, contentHeight, totalHeight, timeY } = useMemo(() => {
+  const { minTs, maxTs, totalHeight, timeY } = useMemo(() => {
     const allTs: number[] = [];
     for (const trunk of trunks) {
       for (const c of trunk.commits) {
@@ -68,38 +85,46 @@ export function GitTimeline({
     return { minTs: min, maxTs: max, contentHeight: content, totalHeight: total, timeY: fn };
   }, [trunks]);
 
-  // ── Trunk X positions: root at center, secondaries offset ──
+  // ── Trunk X positions: shift root left when there are secondary trunks ──
   const trunkX = useMemo(() => {
     const map = new Map<string, number>();
-    const rootX = SVG_W / 2;
-    map.set(rootTrunkName, rootX);
+
+    // With secondary trunks, shift root to ~40% so arcs on right have room
+    const rightCount = Math.ceil(secondaryTrunks.length / 2);
+    const leftCount = Math.floor(secondaryTrunks.length / 2);
+    const arcPadding = maxArcOffset + 60; // space for left-side episode arcs
+    const rightSpace = rightCount * trunkGap + maxArcOffset;
+    const leftSpace = leftCount * trunkGap + arcPadding;
+    const totalNeeded = leftSpace + rightSpace;
+    const rx = secondaryTrunks.length > 0
+      ? Math.max(arcPadding, Math.min(svgW * 0.5, (svgW - rightSpace + leftSpace) / 2))
+      : svgW / 2;
+
+    map.set(rootTrunkName, rx);
 
     secondaryTrunks.forEach((t, i) => {
       const side = i % 2 === 0 ? 1 : -1;
-      const offset = TRUNK_GAP * (Math.floor(i / 2) + 1);
-      map.set(t.name, rootX + side * offset);
+      const offset = trunkGap * (Math.floor(i / 2) + 1);
+      map.set(t.name, rx + side * offset);
     });
 
     return map;
-  }, [rootTrunkName, secondaryTrunks]);
+  }, [rootTrunkName, secondaryTrunks, svgW, trunkGap, maxArcOffset]);
 
-  const rootX = trunkX.get(rootTrunkName) ?? SVG_W / 2;
+  const rootX = trunkX.get(rootTrunkName) ?? svgW / 2;
 
-  // ── Helper: get timestamp for a commit index on a given trunk ──
-  const commitTs = (trunkName: string, idx: number): number => {
+  const commitTs = useCallback((trunkName: string, idx: number): number => {
     const trunk = trunks.find((t) => t.name === trunkName);
     return trunk?.commits[idx]?.timestamp ?? minTs;
-  };
+  }, [trunks, minTs]);
 
-  // ── Arc offset ──
-  const arcOffset = (ep: Episode) => {
+  const arcOffset = useCallback((ep: Episode) => {
     const base = MIN_ARC_OFFSET + ep.lane * ARC_LANE_STEP;
     const boost = Math.min(60, ep.commits.length * 8);
-    return Math.min(MAX_ARC_OFFSET, base + boost);
-  };
+    return Math.min(maxArcOffset, base + boost);
+  }, [maxArcOffset]);
 
-  // ── Arc path (time-based Y) ──
-  function arcPath(ep: Episode): string {
+  const arcPath = useCallback((ep: Episode): string => {
     const tx = trunkX.get(ep.parentTrunk) ?? rootX;
     const y1 = timeY(commitTs(ep.parentTrunk, ep.forkCommitIndex));
     const offset = arcOffset(ep) * (ep.side === 'left' ? -1 : 1);
@@ -111,13 +136,13 @@ export function GitTimeline({
     }
     const dangleY = Math.min(y1 + 80, totalHeight - BOT_PAD);
     return `M ${tx} ${y1} C ${cx} ${y1}, ${cx} ${dangleY - 20}, ${cx} ${dangleY}`;
-  }
+  }, [trunkX, rootX, timeY, commitTs, arcOffset, totalHeight]);
 
   function arcStroke(ep: Episode) {
     return Math.min(5, 2 + ep.commits.length * 0.3);
   }
 
-  // ── Scroll to bottom on load ──
+  // Scroll to bottom on load
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [data]);
@@ -157,7 +182,7 @@ export function GitTimeline({
               )}
               <div className="text-zinc-500">
                 {tooltip.ep.status === 'merged'
-                  ? `Merged → ${tooltip.ep.parentTrunk}`
+                  ? `Merged \u2192 ${tooltip.ep.parentTrunk}`
                   : tooltip.ep.status === 'orphan'
                     ? 'Orphan (30+ days)'
                     : 'Active'}{' '}
@@ -169,7 +194,7 @@ export function GitTimeline({
       )}
 
       <svg
-        width={SVG_W}
+        width={svgW}
         height={totalHeight}
         className="mx-auto block"
         style={{ minHeight: '100%' }}
@@ -191,22 +216,19 @@ export function GitTimeline({
           })}
         </defs>
 
-        {/* ── ROOT TRUNK (main/master) — full height ─── */}
+        {/* ── ROOT TRUNK ─── */}
         {(() => {
           const color = TRUNK_COLORS[rootTrunk.name] || '#06b6d4';
           return (
             <g>
-              {/* Glow */}
               <line
                 x1={rootX} y1={TOP_PAD - 20} x2={rootX} y2={totalHeight - BOT_PAD + 10}
                 stroke={color} strokeWidth={12} opacity={0.06} strokeLinecap="round"
               />
-              {/* Line */}
               <line
                 x1={rootX} y1={TOP_PAD - 20} x2={rootX} y2={totalHeight - BOT_PAD + 10}
                 stroke={`url(#grad-${rootTrunk.name})`} strokeWidth={4} strokeLinecap="round"
               />
-              {/* Label */}
               <text x={rootX} y={TOP_PAD - 36} fill={color} fontSize={14} fontWeight={700} textAnchor="middle">
                 {rootTrunk.name}
               </text>
@@ -217,7 +239,7 @@ export function GitTimeline({
           );
         })()}
 
-        {/* ── SECONDARY TRUNKS — start at fork point, with connector ─── */}
+        {/* ── SECONDARY TRUNKS ─── */}
         {secondaryTrunks.map((trunk) => {
           const tx = trunkX.get(trunk.name)!;
           const color = TRUNK_COLORS[trunk.name] || '#a78bfa';
@@ -232,66 +254,43 @@ export function GitTimeline({
 
           return (
             <g key={trunk.name}>
-              {/* Fork connector: smooth curve from root to this trunk */}
               <path
                 d={`M ${rootX} ${forkY} C ${rootX + (tx - rootX) * 0.3} ${forkY}, ${rootX + (tx - rootX) * 0.7} ${forkY + 30}, ${tx} ${startLineY}`}
-                stroke={color}
-                strokeWidth={3}
-                fill="none"
-                opacity={0.7}
-                strokeLinecap="round"
+                stroke={color} strokeWidth={3} fill="none" opacity={0.7} strokeLinecap="round"
               />
-              {/* Fork dot on root */}
               <circle cx={rootX} cy={forkY} r={5} fill={color} opacity={0.8} />
-
-              {/* Glow */}
               <line
                 x1={tx} y1={startLineY} x2={tx} y2={endY}
                 stroke={color} strokeWidth={10} opacity={0.05} strokeLinecap="round"
               />
-              {/* Trunk line */}
               <line
                 x1={tx} y1={startLineY} x2={tx} y2={endY}
                 stroke={color} strokeWidth={3} opacity={0.8} strokeLinecap="round"
               />
-              {/* Label at start of trunk */}
-              <text
-                x={tx} y={startLineY - 8}
-                fill={color} fontSize={13} fontWeight={700} textAnchor="middle"
-              >
+              <text x={tx} y={startLineY - 8} fill={color} fontSize={13} fontWeight={700} textAnchor="middle">
                 {trunk.name}
               </text>
-              <text
-                x={tx} y={startLineY + 14}
-                fill={color} fontSize={9} fontWeight={400} textAnchor="middle" opacity={0.5}
-              >
+              <text x={tx} y={startLineY + 14} fill={color} fontSize={9} fontWeight={400} textAnchor="middle" opacity={0.5}>
                 {trunk.commits.length} commits
               </text>
             </g>
           );
         })}
 
-        {/* ── TRUNK MERGE ARROWS (develop → main, main → develop) ─── */}
+        {/* ── TRUNK MERGES ─── */}
         {data.trunkMerges.map((tm, i) => {
           const fromX = trunkX.get(tm.fromTrunk) ?? 0;
           const toX = trunkX.get(tm.toTrunk) ?? 0;
-          const fromTs = commitTs(tm.fromTrunk, tm.fromCommitIndex);
-          const toTs = commitTs(tm.toTrunk, tm.toCommitIndex);
-          const fromY = timeY(fromTs);
-          const toY = timeY(toTs);
+          const fromY = timeY(commitTs(tm.fromTrunk, tm.fromCommitIndex));
+          const toY = timeY(commitTs(tm.toTrunk, tm.toCommitIndex));
           const fromColor = TRUNK_COLORS[tm.fromTrunk] || '#06b6d4';
 
           return (
             <g key={`tm-${i}`} opacity={activeEp ? 0.05 : 0.35}>
               <path
                 d={`M ${fromX} ${fromY} C ${(fromX + toX) / 2} ${fromY}, ${(fromX + toX) / 2} ${toY}, ${toX} ${toY}`}
-                stroke={fromColor}
-                strokeWidth={1.5}
-                fill="none"
-                strokeDasharray="6,4"
-                strokeLinecap="round"
+                stroke={fromColor} strokeWidth={1.5} fill="none" strokeDasharray="6,4" strokeLinecap="round"
               />
-              {/* Arrow dot at target */}
               <circle cx={toX} cy={toY} r={3} fill={fromColor} opacity={0.6} />
             </g>
           );
@@ -320,61 +319,35 @@ export function GitTimeline({
               onClick={() => onFocusEpisode(ep.id)}
               className="cursor-pointer"
             >
-              {/* Glow on active */}
               {isActive && (
                 <path
-                  d={arcPath(ep)}
-                  stroke={color}
-                  strokeWidth={arcStroke(ep) + 6}
-                  fill="none"
-                  opacity={0.15}
-                  strokeLinecap="round"
+                  d={arcPath(ep)} stroke={color} strokeWidth={arcStroke(ep) + 6}
+                  fill="none" opacity={0.15} strokeLinecap="round"
                 />
               )}
-              {/* Arc */}
               <path
-                d={arcPath(ep)}
-                stroke={color}
+                d={arcPath(ep)} stroke={color}
                 strokeWidth={isActive ? arcStroke(ep) + 1 : arcStroke(ep)}
-                fill="none"
-                opacity={isActive ? 0.9 : 0.45}
-                strokeLinecap="round"
+                fill="none" opacity={isActive ? 0.9 : 0.45} strokeLinecap="round"
                 strokeDasharray={ep.status === 'orphan' ? '6,4' : undefined}
               />
-              {/* Fork dot */}
               <circle
-                cx={tx}
-                cy={timeY(commitTs(ep.parentTrunk, ep.forkCommitIndex))}
-                r={isActive ? 5 : 3}
-                fill={color}
-                opacity={isActive ? 1 : 0.5}
+                cx={tx} cy={timeY(commitTs(ep.parentTrunk, ep.forkCommitIndex))}
+                r={isActive ? 5 : 3} fill={color} opacity={isActive ? 1 : 0.5}
               />
-              {/* Merge dot */}
               {ep.mergeCommitIndex != null && (
                 <circle
-                  cx={tx}
-                  cy={timeY(commitTs(ep.parentTrunk, ep.mergeCommitIndex))}
-                  r={isActive ? 5 : 3}
-                  fill={color}
-                  opacity={isActive ? 1 : 0.35}
+                  cx={tx} cy={timeY(commitTs(ep.parentTrunk, ep.mergeCommitIndex))}
+                  r={isActive ? 5 : 3} fill={color} opacity={isActive ? 1 : 0.35}
                 />
               )}
-              {/* Unmerged end dot */}
               {ep.mergeCommitIndex == null && (() => {
                 const y1 = timeY(commitTs(ep.parentTrunk, ep.forkCommitIndex));
                 const offset = arcOffset(ep) * (ep.side === 'left' ? -1 : 1);
                 const endY = Math.min(y1 + 80, totalHeight - BOT_PAD);
-                return (
-                  <circle
-                    cx={tx + offset}
-                    cy={endY}
-                    r={3}
-                    fill={color}
-                    opacity={0.5}
-                  />
-                );
+                return <circle cx={tx + offset} cy={endY} r={3} fill={color} opacity={0.5} />;
               })()}
-              {/* Avatar + label at arc midpoint */}
+              {/* Avatar + label */}
               {(() => {
                 const forkY = timeY(commitTs(ep.parentTrunk, ep.forkCommitIndex));
                 const mergeY = ep.mergeCommitIndex != null
@@ -395,11 +368,8 @@ export function GitTimeline({
                           <circle r={avatarR} />
                         </clipPath>
                         <image
-                          href={ep.authorAvatar}
-                          x={-avatarR}
-                          y={-avatarR}
-                          width={avatarR * 2}
-                          height={avatarR * 2}
+                          href={ep.authorAvatar} x={-avatarR} y={-avatarR}
+                          width={avatarR * 2} height={avatarR * 2}
                           clipPath={`url(#clip-${ep.id})`}
                         />
                       </g>
@@ -416,10 +386,7 @@ export function GitTimeline({
                     >
                       {truncate(ep.displayName, 28)}
                       {ep.prNumber && (
-                        <tspan fontSize={8} opacity={0.4}>
-                          {' '}
-                          #{ep.prNumber}
-                        </tspan>
+                        <tspan fontSize={8} opacity={0.4}> #{ep.prNumber}</tspan>
                       )}
                     </text>
                   </g>
@@ -429,21 +396,19 @@ export function GitTimeline({
           );
         })}
 
-        {/* ── Trunk commit dots ─── */}
+        {/* ── Commit dots ─── */}
         {trunks.map((trunk) => {
           const tx = trunkX.get(trunk.name)!;
           const color = TRUNK_COLORS[trunk.name] || '#06b6d4';
           const longestTrunk = Math.max(...trunks.map((t) => t.commits.length));
           const sparse = longestTrunk > 80;
 
-          return trunk.commits.map((c, i) => {
+          return trunk.commits.map((c) => {
             if (sparse && !c.isMerge) return null;
             const y = timeY(c.timestamp);
             return (
               <circle
-                key={c.hash}
-                cx={tx}
-                cy={y}
+                key={c.hash} cx={tx} cy={y}
                 r={c.isMerge ? 3.5 : 1.5}
                 fill={c.isMerge ? color : '#3f3f46'}
                 opacity={activeEp ? 0.05 : c.isMerge ? 0.4 : 0.2}
@@ -452,18 +417,14 @@ export function GitTimeline({
           });
         })}
 
-        {/* ── Time labels along left edge ─── */}
+        {/* ── Time labels ─── */}
         {[0, 0.25, 0.5, 0.75, 1].map((pct) => {
           const ts = minTs + pct * (maxTs - minTs);
           const y = timeY(ts);
           return (
             <text
-              key={pct}
-              x={30}
-              y={y + 3}
-              fill="#3f3f46"
-              fontSize={9}
-              fontFamily="JetBrains Mono, monospace"
+              key={pct} x={30} y={y + 3}
+              fill="#3f3f46" fontSize={9} fontFamily="JetBrains Mono, monospace"
             >
               {fmtDate(new Date(ts).toISOString())}
             </text>

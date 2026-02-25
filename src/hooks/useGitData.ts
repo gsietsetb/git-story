@@ -14,7 +14,10 @@ export function useGitData() {
 
   useEffect(() => {
     fetch('/api/repos')
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error('Failed');
+        return r.json();
+      })
       .then(setRepos)
       .catch(() => {});
   }, []);
@@ -28,12 +31,16 @@ export function useGitData() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ repoPath, ...(token ? { token } : {}) }),
       });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Analysis failed');
+      const text = await res.text();
+      if (!text) throw new Error('Empty response from server');
+      let parsed: any;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error(`Invalid response from server (${res.status})`);
       }
-      const result = await res.json();
-      setData(result);
+      if (!res.ok) throw new Error(parsed.error || `Analysis failed (${res.status})`);
+      setData(parsed);
     } catch (e: any) {
       setError(e.message);
       setData(null);
